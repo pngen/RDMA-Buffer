@@ -42,5 +42,10 @@ bool virtual_unlock(void* p, std::uint64_t length, std::string& err);
 // Touch every page of the range so it is resident.
 std::uint64_t touch_range(volatile unsigned char* p, std::uint64_t length);
 
+// Replace the file at `path` with `size` bytes: they go to a temporary file of
+// this call, are flushed to the device, and then take the place of the old file
+// in one step. On failure the old file is untouched and `err` names the step.
+bool replace_file(const std::string& path, const std::uint8_t* data, std::size_t size, std::string& err);
+
 } // namespace windows_os
 } // namespace rdmabuffer

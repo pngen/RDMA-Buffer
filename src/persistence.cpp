@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 namespace rdmabuffer {
 namespace persistence {
@@ -16,6 +17,9 @@ namespace persistence {
 namespace {
 
 constexpr std::size_t max_count = (1u << 20); // bounded element count.
+
+// Only the defined access rights exist.
+bool valid_rights(AccessMask m) noexcept { return m <= 0x1Fu; }
 
 void write_id(bytes::Writer& w, std::uint64_t v) { w.u64(v); }
 
@@ -65,6 +69,7 @@ bool decode_descriptor(bytes::Reader& r, BufferDescriptor& b) {
     if (lt > static_cast<std::uint8_t>(LifetimePolicy::EPHEMERAL)) return false;
     if (pv > static_cast<std::uint8_t>(Provenance::UNKNOWN)) return false;
     if (fr > static_cast<std::uint8_t>(Freshness::UNKNOWN)) return false;
+    if (!valid_rights(am)) return false;
     b.direction = static_cast<TransferDirection>(dr);
     b.requested_access = am;
     b.registration_mode = static_cast<RegistrationMode>(rm);
@@ -97,9 +102,10 @@ bool decode_remote_key(bytes::Reader& r, RemoteKey& k) {
         !r.u64(reinterpret_cast<std::uint64_t&>(k.backend))) return false;
     std::uint8_t t = 0; if (!r.u8(t)) return false; if (t > static_cast<std::uint8_t>(TransportClass::UNKNOWN)) return false;
     k.transport = static_cast<TransportClass>(t);
-    if (!r.u8(k.access)) return false;
+    if (!r.u8(k.access) || !valid_rights(k.access)) return false;
     if (!r.u64(k.start) || !r.u64(k.length) || !r.u64(k.opaque_value)) return false;
     std::uint8_t rv = 0, pv = 0; if (!r.u8(rv) || !r.u8(pv)) return false;
+    if (rv > 1) return false;
     k.revoked = rv != 0; if (pv > static_cast<std::uint8_t>(Provenance::UNKNOWN)) return false;
     k.provenance = static_cast<Provenance>(pv);
     return true;
@@ -119,7 +125,7 @@ bool decode_local_key(bytes::Reader& r, LocalKey& k) {
         !r.u64(reinterpret_cast<std::uint64_t&>(k.boot)) ||
         !r.u64(reinterpret_cast<std::uint64_t&>(k.backend))) return false;
     std::uint8_t t = 0, pv = 0;
-    if (!r.u8(t) || !r.u8(k.access)) return false;
+    if (!r.u8(t) || !r.u8(k.access) || !valid_rights(k.access)) return false;
     if (t > static_cast<std::uint8_t>(TransportClass::UNKNOWN)) return false;
     if (!r.u64(k.opaque_value) || !r.u8(pv)) return false;
     if (pv > static_cast<std::uint8_t>(Provenance::UNKNOWN)) return false;
@@ -168,6 +174,7 @@ bool decode_registration(bytes::Reader& r, RegistrationRecord& rec) {
     if (tc > static_cast<std::uint8_t>(TransportClass::UNKNOWN)) return false;
     rec.domain = static_cast<MemoryDomain>(dom);
     rec.transport_class = static_cast<TransportClass>(tc);
+    if (!valid_rights(acc)) return false;
     rec.granted_access = acc;
     if (!r.u64(rec.start) || !r.u64(rec.length) || !r.u64(rec.page_alignment)) return false;
     if (!r.u64(reinterpret_cast<std::uint64_t&>(rec.owner)) ||
@@ -247,9 +254,10 @@ bool decode_backend_info(bytes::Reader& r, BackendInfo& b) {
     }
     if (!r.u64(b.capabilities.max_registration_length) || !r.u64(b.capabilities.required_alignment)) return false;
     std::uint8_t v[13];
-    for (auto& x : v) { if (!r.u8(x)) return false; }
-    auto cap8 = [](std::uint8_t x) { return x <= static_cast<std::uint8_t>(CapabilityState::UNKNOWN)
-                                        ? static_cast<CapabilityState>(x) : CapabilityState::UNKNOWN; };
+    for (auto& x : v) {
+        if (!r.u8(x) || x > static_cast<std::uint8_t>(CapabilityState::UNKNOWN)) return false;
+    }
+    auto cap8 = [](std::uint8_t x) { return static_cast<CapabilityState>(x); };
     b.capabilities.remote_read = cap8(v[0]);
     b.capabilities.remote_write = cap8(v[1]);
     b.capabilities.remote_atomic = cap8(v[2]);
@@ -264,8 +272,8 @@ bool decode_backend_info(bytes::Reader& r, BackendInfo& b) {
     b.capabilities.key_rotation = cap8(v[11]);
     b.capabilities.revocation = cap8(v[12]);
     std::uint8_t cp = 0; if (!r.u8(cp)) return false;
-    b.capabilities.provenance = cp <= static_cast<std::uint8_t>(Provenance::UNKNOWN)
-                                     ? static_cast<Provenance>(cp) : Provenance::UNKNOWN;
+    if (cp > static_cast<std::uint8_t>(Provenance::UNKNOWN)) return false;
+    b.capabilities.provenance = static_cast<Provenance>(cp);
     return true;
 }
 
@@ -361,6 +369,9 @@ std::vector<std::uint8_t> serialize(const PersistableState& state) {
     encode_accounting(w, state.accounting_summary);
     w.u64(static_cast<std::uint64_t>(state.backend_capability_snapshot.size()));
     for (const auto& b : state.backend_capability_snapshot) encode_backend_info(w, b);
+    w.u64(state.watermarks.next_registration);
+    w.u64(state.watermarks.next_domain);
+    w.u64(state.watermarks.next_lease);
 
     std::vector<std::uint8_t> body = w.take();
     const std::uint32_t c = crc32(body.data(), body.size());
@@ -378,7 +389,7 @@ bool parse(std::span<const std::uint8_t> bytes_in, PersistableState& state, std:
     std::uint32_t magic = 0, ver = 0;
     if (!r.u32(magic) || !r.u32(ver)) { err = "TRUNCATED"; return false; }
     if (magic != format_magic) { err = "BAD_MAGIC"; return false; }
-    if (ver != format_version) { err = "BAD_VERSION"; return false; }
+    if (ver < oldest_format_version || ver > format_version) { err = "BAD_VERSION"; return false; }
 
     // Checksum over the body (everything except the trailer).
     const std::uint32_t expected = crc32(body.data(), body.size());
@@ -390,52 +401,55 @@ bool parse(std::span<const std::uint8_t> bytes_in, PersistableState& state, std:
     if (expected != stored_crc) { err = "CHECKSUM_MISMATCH"; return false; }
 
     if (!r.u64(reinterpret_cast<std::uint64_t&>(state.policy_generation))) { err = "TRUNCATED"; return false; }
-    if (!decode_authority(r, state.authority_snapshot)) { err = "TRUNCATED"; return false; }
+    if (!decode_authority(r, state.authority_snapshot)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; }
 
     std::uint64_t n = 0;
     if (!r.u64(n)) { err = "TRUNCATED"; return false; }
     if (n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.buffers.clear();
-    for (std::uint64_t i = 0; i < n; ++i) { BufferDescriptor b; if (!decode_descriptor(r, b)) { err = "TRUNCATED"; return false; } state.buffers.push_back(std::move(b)); }
+    for (std::uint64_t i = 0; i < n; ++i) { BufferDescriptor b; if (!decode_descriptor(r, b)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; } state.buffers.push_back(std::move(b)); }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.registrations.clear();
-    for (std::uint64_t i = 0; i < n; ++i) { RegistrationRecord rec; if (!decode_registration(r, rec)) { err = "TRUNCATED"; return false; } state.registrations.push_back(std::move(rec)); }
+    for (std::uint64_t i = 0; i < n; ++i) { RegistrationRecord rec; if (!decode_registration(r, rec)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; } state.registrations.push_back(std::move(rec)); }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.domains.clear();
     for (std::uint64_t i = 0; i < n; ++i) { std::uint64_t v = 0; if (!r.u64(v)) { err = "TRUNCATED"; return false; } state.domains.push_back(ProtectionDomainId(v)); }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.remote_key_history.clear();
-    for (std::uint64_t i = 0; i < n; ++i) { RemoteKey k; if (!decode_remote_key(r, k)) { err = "TRUNCATED"; return false; } state.remote_key_history.push_back(std::move(k)); }
+    for (std::uint64_t i = 0; i < n; ++i) { RemoteKey k; if (!decode_remote_key(r, k)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; } state.remote_key_history.push_back(std::move(k)); }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.local_key_history.clear();
-    for (std::uint64_t i = 0; i < n; ++i) { LocalKey k; if (!decode_local_key(r, k)) { err = "TRUNCATED"; return false; } state.local_key_history.push_back(std::move(k)); }
+    for (std::uint64_t i = 0; i < n; ++i) { LocalKey k; if (!decode_local_key(r, k)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; } state.local_key_history.push_back(std::move(k)); }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.revocation_history.clear();
     for (std::uint64_t i = 0; i < n; ++i) { std::string s; if (!r.str(s, max_count)) { err = "TRUNCATED"; return false; } state.revocation_history.push_back(std::move(s)); }
     if (!decode_accounting(r, state.accounting_summary)) { err = "TRUNCATED"; return false; }
     if (!r.u64(n) || n > max_count) { err = "IMPOSSIBLE_COUNT"; return false; }
     state.backend_capability_snapshot.clear();
-    for (std::uint64_t i = 0; i < n; ++i) { BackendInfo b; if (!decode_backend_info(r, b)) { err = "TRUNCATED"; return false; } state.backend_capability_snapshot.push_back(std::move(b)); }
+    for (std::uint64_t i = 0; i < n; ++i) { BackendInfo b; if (!decode_backend_info(r, b)) { err = r.ok() ? "INVALID_ENUM" : "TRUNCATED"; return false; } state.backend_capability_snapshot.push_back(std::move(b)); }
+    state.watermarks = IdentityWatermarks{};
+    if (ver >= 2 && (!r.u64(state.watermarks.next_registration) || !r.u64(state.watermarks.next_domain) ||
+                     !r.u64(state.watermarks.next_lease))) { err = "TRUNCATED"; return false; }
     if (r.remaining() != 0) { err = "TRAILING_GARBAGE"; return false; }
 
     // Logical integrity checks: duplicate identity and generation regression.
     {
-        std::vector<std::uint64_t> seen;
+        std::unordered_set<std::uint64_t> seen;
         for (const auto& b : state.buffers) {
+            if (!b.id.is_valid()) { err = "INVALID_IDENTITY"; return false; }
             if (b.generation.value() == 0) { err = "GENERATION_REGRESSION"; return false; }
-            for (const auto v : seen) if (v == b.id.value()) { err = "DUPLICATE_IDENTITY"; return false; }
-            seen.push_back(b.id.value());
+            if (!seen.insert(b.id.value()).second) { err = "DUPLICATE_IDENTITY"; return false; }
         }
         seen.clear();
         for (const auto& rec : state.registrations) {
+            if (!rec.id.is_valid()) { err = "INVALID_IDENTITY"; return false; }
             if (rec.registration_generation.value() == 0) { err = "GENERATION_REGRESSION"; return false; }
-            for (const auto v : seen) if (v == rec.id.value()) { err = "DUPLICATE_IDENTITY"; return false; }
-            seen.push_back(rec.id.value());
+            if (!seen.insert(rec.id.value()).second) { err = "DUPLICATE_IDENTITY"; return false; }
         }
         seen.clear();
         for (const auto& d : state.domains) {
-            for (const auto v : seen) if (v == d.value()) { err = "DUPLICATE_IDENTITY"; return false; }
-            seen.push_back(d.value());
+            if (!d.is_valid()) { err = "INVALID_IDENTITY"; return false; }
+            if (!seen.insert(d.value()).second) { err = "DUPLICATE_IDENTITY"; return false; }
         }
     }
     err.clear();
@@ -452,12 +466,16 @@ std::string semantic_digest(const PersistableState& state) {
       << "," << state.authority_snapshot.backend_generation.value() << ";";
     for (const auto& b : state.buffers) {
         o << "buf" << b.id.value() << ":" << b.generation.value() << ":" << b.byte_length << ":"
-          << static_cast<int>(b.domain) << ";";
+          << static_cast<int>(b.domain) << ":" << b.owner.value() << ":"
+          << static_cast<int>(b.requested_access) << ";";
     }
     for (const auto& rec : state.registrations) {
         o << "reg" << rec.id.value() << ":" << rec.buffer_id.value() << ":"
           << rec.buffer_generation.value() << ":" << rec.registration_generation.value() << ":"
-          << rec.start << ":" << rec.length << ";" ;
+          << rec.start << ":" << rec.length << ":" << rec.owner.value() << ":"
+          << rec.domain_id.value() << ":" << rec.backend.value() << ":"
+          << rec.epoch.value() << ":" << rec.boot.value() << ":"
+          << static_cast<int>(rec.granted_access) << ":" << static_cast<int>(rec.lifecycle) << ";";
     }
     for (const auto& d : state.domains) o << "dom" << d.value() << ";";
     for (const auto& k : state.remote_key_history) {

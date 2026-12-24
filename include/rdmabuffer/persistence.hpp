@@ -24,6 +24,15 @@
 
 namespace rdmabuffer {
 
+// The next identities the saving runtime would have issued. The state only names
+// objects that still exist; without these, the identity of one that already
+// ended could be issued again after a recovery.
+struct IdentityWatermarks {
+    std::uint64_t next_registration{0}; // 0: not recorded.
+    std::uint64_t next_domain{0};
+    std::uint64_t next_lease{0};
+};
+
 // A logical snapshot of everything that is legal to persist.
 struct PersistableState {
     std::uint32_t format_version{1};
@@ -38,12 +47,14 @@ struct PersistableState {
     std::vector<BackendInfo> backend_capability_snapshot;
     AuthoritySnapshot authority_snapshot;
     PolicyGeneration policy_generation;
+    IdentityWatermarks watermarks;
 };
 
 namespace persistence {
 
 constexpr std::uint32_t format_magic = 0x52444D31u; // "RDM1"
-constexpr std::uint32_t format_version = 1u;
+constexpr std::uint32_t format_version = 2u;
+constexpr std::uint32_t oldest_format_version = 1u; // still read; has no watermarks.
 
 // Deterministic serialization of the state into a bounded binary encoding with
 // a CRC-32 trailer and a semantic digest string.

@@ -12,22 +12,28 @@
 #include "rdmabuffer/protocol.hpp"
 #include "rdmabuffer/rdmabuffer.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <process.h>
 #include <windows.h>
 #pragma comment(lib, "ws2_32.lib")
 #define RDB_SOCKET SOCKET
 #define RDB_INVALID INVALID_SOCKET
 #define RDB_CLOSESOCK closesocket
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #define RDB_SOCKET int
 #define RDB_INVALID (-1)
 #define RDB_CLOSESOCK(c) ::close(c)
@@ -64,8 +70,8 @@ AuthoritySnapshot snapshot(CoordinatorEpoch epoch, WorkerBootId boot) {
 AuthorityEnvelope envelope(const AuthoritySnapshot& s) {
     AuthorityEnvelope e;
     e.coordinator_epoch = s.coordinator_epoch; e.worker_boot = s.worker_boot;
-    e.owner = OwnerId(1); e.owner_generation = OwnerGeneration(1); e.worker_generation = WorkerGeneration(1);
-    e.node = NodeId(1); e.process = ProcessId(1);
+    e.owner = s.owner; e.owner_generation = s.owner_generation; e.worker_generation = s.worker_generation;
+    e.node = s.node; e.process = s.process;
     return e;
 }
 AuthorityEnvelope envelope_epoch_boot(const AuthoritySnapshot& s, std::uint64_t boot) {
@@ -98,206 +104,385 @@ bool recv_frame(RDB_SOCKET s, protocol::Frame& f, std::string& err) {
     return protocol::decode_frame(frame, f, consumed, err);
 }
 
+// A worker process this coordinator started. Whatever way the coordinator ends,
+// a worker that is still running ends with it.
+class Worker {
+public:
+    Worker() = default;
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
 #ifdef _WIN32
-HANDLE spawn_worker(const std::string& exe, const std::string& host, const std::string& port,
-                    const std::string& role, const std::string& extra) {
-    std::string cmd = "\"" + exe + "\" " + host + " " + port + " " + role;
-    if (!extra.empty()) cmd += " " + extra;
-    STARTUPINFOA si{}; si.cb = sizeof(si);
-    // Redirect the worker's std handles to NUL so a long-lived worker never
-    // holds the coordinator/test stdout pipe open (which would block readers).
-    HANDLE nulHandle = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (nulHandle != INVALID_HANDLE_VALUE) {
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = nulHandle;
-        si.hStdError = nulHandle;
+    ~Worker() {
+        if (process_ == nullptr) return;
+        if (!exited()) TerminateProcess(process_, 1);
+        CloseHandle(process_);
     }
-    PROCESS_INFORMATION pi{};
-    std::vector<char> cl(cmd.begin(), cmd.end()); cl.push_back('\0');
-    if (!CreateProcessA(nullptr, cl.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        std::printf("coordinator: spawn worker failed err=%lu\n", (unsigned long)GetLastError());
+    bool started() const { return process_ != nullptr; }
+    bool exited() const { return process_ != nullptr && WaitForSingleObject(process_, 0) == WAIT_OBJECT_0; }
+    unsigned long wait_exit() {
+        DWORD code = 0;
+        WaitForSingleObject(process_, INFINITE);
+        GetExitCodeProcess(process_, &code);
+        return code;
+    }
+    bool kill(unsigned code) { return TerminateProcess(process_, code) != 0; }
+
+    bool spawn(const std::string& exe, const std::string& host, const std::string& port,
+               const std::string& role, const std::string& extra) {
+        std::string cmd = "\"" + exe + "\" " + host + " " + port + " " + role;
+        if (!extra.empty()) cmd += " " + extra;
+        STARTUPINFOA si{}; si.cb = sizeof(si);
+        // Redirect the worker's std handles to NUL so a long-lived worker never
+        // holds the coordinator/test stdout pipe open (which would block readers).
+        HANDLE nulHandle = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (nulHandle != INVALID_HANDLE_VALUE) {
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = nulHandle;
+            si.hStdError = nulHandle;
+        }
+        PROCESS_INFORMATION pi{};
+        std::vector<char> cl(cmd.begin(), cmd.end()); cl.push_back('\0');
+        const BOOL ok = CreateProcessA(nullptr, cl.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+        const unsigned long code = GetLastError();
         if (nulHandle != INVALID_HANDLE_VALUE) CloseHandle(nulHandle);
-        return INVALID_HANDLE_VALUE;
+        if (!ok) {
+            std::printf("coordinator: spawn worker failed err=%lu\n", code);
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        process_ = pi.hProcess;
+        return true;
     }
-    if (nulHandle != INVALID_HANDLE_VALUE) CloseHandle(nulHandle);
-    CloseHandle(pi.hThread);
-    return pi.hProcess;
+
+private:
+    HANDLE process_{nullptr};
+#else
+    // The scenario needs process control that is only implemented on Windows.
+    bool started() const { return false; }
+    bool exited() const { return false; }
+    unsigned long wait_exit() { return 1; }
+    bool kill(unsigned) { return false; }
+    bool spawn(const std::string&, const std::string&, const std::string&, const std::string&, const std::string&) {
+        std::printf("coordinator: --scenario is only implemented on Windows\n");
+        return false;
+    }
+#endif
+};
+
+struct Connection {
+    RDB_SOCKET s{RDB_INVALID};
+    Connection() = default;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+    ~Connection() { close(); }
+    void close() { if (s != RDB_INVALID) { RDB_CLOSESOCK(s); s = RDB_INVALID; } }
+};
+
+// Waits for the next worker to connect. A worker that was started here and
+// ended without connecting is an error, not a reason to wait forever.
+bool accept_worker(RDB_SOCKET listener, const Worker& worker, Connection& c) {
+    for (;;) {
+        const bool gone = worker.exited(); // before looking, so a last connection is still seen.
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(listener, &ready);
+        timeval step{};
+        step.tv_usec = 100000;
+        const int n = ::select(static_cast<int>(listener) + 1, &ready, nullptr, nullptr, &step);
+        if (n > 0) { c.s = ::accept(listener, nullptr, nullptr); return c.s != RDB_INVALID; }
+        if (n < 0 || gone) return false;
+    }
 }
-#endif
 
-} // namespace
+bool greet(const Connection& c, std::uint64_t boot, std::uint64_t epoch, std::uint64_t seq, std::string& err) {
+    protocol::Frame f;
+    std::string role;
+    if (!recv_frame(c.s, f, err)) return false;
+    if (f.kind != protocol::MessageKind::HELLO || !wire::decode_hello(f.payload, role)) { err = "not a HELLO"; return false; }
+    if (!send_frame(c.s, protocol::MessageKind::HELLO_ACK, seq, wire::encode_hello_ack(boot, epoch, 1))) { err = "send"; return false; }
+    return true;
+}
 
-int main(int argc, char** argv) {
-    int port = 0; std::string worker_exe; bool scenario = false; std::string proof_path;
+struct Options {
+    int port{39121};
+    std::string worker_exe{"rdma-buffer-worker"};
+    std::string proof_path;
+    bool scenario{false};
+};
+
+bool parse_options(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
-        else if (std::string(argv[i]) == "--worker" && i + 1 < argc) worker_exe = argv[++i];
-        else if (std::string(argv[i]) == "--proof" && i + 1 < argc) proof_path = argv[++i];
-        else if (std::string(argv[i]) == "--scenario") scenario = true;
+        const std::string a = argv[i];
+        if (a == "--scenario") { o.scenario = true; continue; }
+        if (i + 1 >= argc) return false;
+        const std::string v = argv[++i];
+        if (a == "--port") {
+            // 0 lets the system choose; the chosen port is reported.
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), o.port);
+            if (ec != std::errc{} || end != v.data() + v.size() || o.port < 0 || o.port > 65535) return false;
+        }
+        else if (a == "--worker") o.worker_exe = v;
+        else if (a == "--proof") o.proof_path = v;
+        else return false;
     }
-    if (port == 0) port = 39121;
-    if (!proof_path.empty()) g_proof = std::fopen(proof_path.c_str(), "w");
-    if (worker_exe.empty()) worker_exe = "rdma-buffer-worker";
+    return true;
+}
 
-#ifdef _WIN32
-    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-    RDB_SOCKET listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listener == RDB_INVALID) { std::printf("coordinator: socket failed\n"); return 1; }
-    BOOL reuse = TRUE; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    sockaddr_in ba{}; ba.sin_family = AF_INET; ba.sin_port = htons((u_short)port); inet_pton(AF_INET, "127.0.0.1", &ba.sin_addr);
-    if (::bind(listener, reinterpret_cast<sockaddr*>(&ba), sizeof(ba)) != 0 || ::listen(listener, 8) != 0) {
-        std::printf("coordinator: bind/listen failed\n"); return 1;
+// Registers the buffer the connected worker asks for, in the domain and at the
+// backend it names, and answers it.
+bool serve_register(const Connection& c, Rdmabuffer& rt, BackendId default_backend, const AuthoritySnapshot& s,
+                    std::uint64_t seq, RegisterResult& rr, RegistrationRecord& rec, std::string& err) {
+    protocol::Frame f;
+    if (!recv_frame(c.s, f, err)) return false;
+    BufferDescriptor d; std::uint64_t domid = 0, backendid = 0;
+    if (f.kind != protocol::MessageKind::REGISTER_BUFFER || !wire::decode_register(f.payload, d, domid, backendid)) {
+        err = "not a valid REGISTER_BUFFER";
+        return false;
     }
-    std::printf("COORDINATOR LISTENING port=%d worker=%s\n", port, worker_exe.c_str());
+    if (rt.create_buffer(d).is_valid()) {
+        rr = rt.register_buffer(d, backendid == 0 ? default_backend : BackendId(backendid),
+                                ProtectionDomainId(domid), envelope(s));
+    } else {
+        rr.explanation = "buffer id and generation are already in use";
+    }
+    if (rr.ok && !rt.get_registration(rr.registration, rec)) { err = "registration vanished"; return false; }
+    if (!send_frame(c.s, protocol::MessageKind::REGISTER_BUFFER_ACK, seq,
+                    wire::encode_register_ack(rr.ok, rr.registration.value(),
+                                              rec.remote_key.key_generation.value(), rr.explanation))) {
+        err = "send";
+        return false;
+    }
+    return true;
+}
+
+RemoteAccessRequest access_to(const RegistrationRecord& rec, const AuthorityEnvelope& e) {
+    RemoteAccessRequest q;
+    q.source_registration = rec.id; q.offset = 0; q.length = 4;
+    q.kind = OperationKind::WRITE; q.required_rights = access_mask(AccessRight::REMOTE_WRITE);
+    q.expected_buffer_generation = rec.buffer_generation;
+    q.expected_registration_generation = rec.registration_generation;
+    q.expected_remote_key_generation = rec.remote_key.key_generation;
+    q.authority = e; q.domain = rec.domain_id; q.backend = rec.backend;
+    q.node = e.node; q.process = e.process;
+    return q;
+}
+
+int stop(const std::string& what, const std::string& err = "") {
+    std::printf("coordinator: %s%s%s\n", what.c_str(), err.empty() ? "" : ": ", err.c_str());
+    std::fflush(stdout);
+    return 1;
+}
+
+int run(const Options& o, RDB_SOCKET listener, int port) {
+    std::printf("COORDINATOR LISTENING port=%d worker=%s\n", port, o.worker_exe.c_str());
     std::fflush(stdout);
 
     Rdmabuffer rt;
     auto syn = std::make_shared<SyntheticBackend>(424242);
     rt.add_backend(syn);
-    AuthoritySnapshot snap = snapshot(CoordinatorEpoch(1), WorkerBootId(1));
+    const AuthoritySnapshot snap = snapshot(CoordinatorEpoch(1), WorkerBootId(1));
     rt.set_authority(snap);
-    ProtectionDomainId dom = rt.create_protection_domain(NodeId(1), ProcessId(1));
+    const ProtectionDomainId dom = rt.create_protection_domain(NodeId(1), ProcessId(1));
 
-    std::uint64_t next_boot = 2;
-    RegistrationId regA;
-    RemoteKeyGeneration keygenA;
-    const char* host = "127.0.0.1";
+    const std::string host = "127.0.0.1";
     const std::string portstr = std::to_string(port);
-    std::uint64_t bootA = 1;
-
-#ifdef _WIN32
-    HANDLE workerA = INVALID_HANDLE_VALUE;
-    if (scenario) workerA = spawn_worker(worker_exe, host, portstr, "register-hold", "");
-#endif
+    std::uint64_t next_boot = 2;
+    const std::uint64_t bootA = snap.worker_boot.value();
+    std::string err;
 
     // Worker A: connect, boot 1, register buffer id=1 gen=1.
-    {
-        RDB_SOCKET c = ::accept(listener, nullptr, nullptr);
-        if (c == RDB_INVALID) { std::printf("coordinator: accept A failed\n"); return 1; }
-        protocol::Frame f; std::string err;
-        if (!recv_frame(c, f, err)) { std::printf("coordinator: A hello missing (%s)\n", err.c_str()); return 1; }
-        send_frame(c, protocol::MessageKind::HELLO_ACK, 1, wire::encode_hello_ack(bootA, snap.coordinator_epoch.value(), 1));
-        if (!recv_frame(c, f, err) || f.kind != protocol::MessageKind::REGISTER_BUFFER) { std::printf("coordinator: A register missing (%s)\n", err.c_str()); return 1; }
-        BufferDescriptor d; std::uint64_t domid = 0, backendid = 0;
-        wire::decode_register(f.payload, d, domid, backendid);
-        rt.create_buffer(d);
-        RegisterResult rr = rt.register_buffer(d, syn->id(), dom, envelope(snap));
-        if (rr.ok) {
-            regA = rr.registration;
-            RegistrationRecord rec; rt.get_registration(regA, rec); keygenA = rec.remote_key.key_generation;
-        }
-        send_frame(c, protocol::MessageKind::REGISTER_BUFFER_ACK, 2, wire::encode_register_ack(rr.ok, rr.registration.value(), keygenA.value(), rr.explanation));
-        PROOF(rr.ok, "worker A registered buffer id=1 gen=1 under boot=1");
-#ifdef _WIN32
-        // Keep worker A alive for the kill step: hold the socket open.
-#endif
-        // Worker A holds; we do not close immediately. Keep connA for kill.
-        // We'll close at kill step.
-        // Mark g_connA via local; not needed further since we accept next.
-        // To avoid blocking, we close now and rely on process kill for liveness.
-        RDB_CLOSESOCK(c);
-    }
+    Worker workerA;
+    Connection connA;
+    RegisterResult regA;
+    RegistrationRecord recA;
+    if (o.scenario && !workerA.spawn(o.worker_exe, host, portstr, "register-hold", "")) return 1;
+    if (!accept_worker(listener, workerA, connA)) return stop("worker A did not connect");
+    if (!greet(connA, bootA, snap.coordinator_epoch.value(), 1, err)) return stop("A hello", err);
+    if (!serve_register(connA, rt, syn->id(), snap, 2, regA, recA, err)) return stop("A register", err);
+    PROOF(regA.ok, "worker A registered buffer id=1 gen=1 under boot=1");
+    if (!regA.ok) return stop("worker A has no registration", regA.explanation);
 
-    // Worker B (access) on the same registration.
-    if (scenario) {
-        HANDLE hb = spawn_worker(worker_exe, host, portstr, "access",
-                                 std::to_string(regA.value()) + " " + std::to_string(bootA) + " " + std::to_string(keygenA.value()) + " 1");
-        (void)hb;
-    }
+    // Worker B (access) on the same registration. Worker A stays connected.
     {
-        RDB_SOCKET c = ::accept(listener, nullptr, nullptr);
-        if (c == RDB_INVALID) { std::printf("coordinator: accept B failed\n"); return 1; }
-        protocol::Frame f; std::string err;
-        if (!recv_frame(c, f, err)) { std::printf("coordinator: B hello missing\n"); return 1; }
-        const std::uint64_t bootB = next_boot++;
-        send_frame(c, protocol::MessageKind::HELLO_ACK, 3, wire::encode_hello_ack(bootB, snap.coordinator_epoch.value(), 1));
-        if (!recv_frame(c, f, err) || f.kind != protocol::MessageKind::REQUEST_ACCESS) { std::printf("coordinator: B access missing (%s)\n", err.c_str()); return 1; }
+        Worker workerB;
+        Connection c;
+        if (o.scenario && !workerB.spawn(o.worker_exe, host, portstr, "access",
+                                         std::to_string(recA.id.value()) + " " + std::to_string(bootA) + " " +
+                                         std::to_string(recA.remote_key.key_generation.value()) + " 1")) return 1;
+        if (!accept_worker(listener, workerB, c)) return stop("worker B did not connect");
+        if (!greet(c, next_boot++, snap.coordinator_epoch.value(), 3, err)) return stop("B hello", err);
+        protocol::Frame f;
         std::uint64_t regV = 0, off = 0, len = 0, kind = 0, bootArg = 0, expKey = 0; std::uint8_t access = 0;
-        wire::decode_access(f.payload, regV, off, len, kind, access, bootArg, expKey);
-        RemoteAccessRequest q;
-        q.source_registration = RegistrationId(regV); q.offset = 0; q.length = 4;
-        q.kind = OperationKind::WRITE; q.required_rights = access_mask(AccessRight::REMOTE_WRITE);
-        q.expected_buffer_generation = BufferGeneration(1); q.expected_registration_generation = RegistrationGeneration(1);
+        if (!recv_frame(c.s, f, err)) return stop("B access", err);
+        if (f.kind != protocol::MessageKind::REQUEST_ACCESS ||
+            !wire::decode_access(f.payload, regV, off, len, kind, access, bootArg, expKey)) return stop("B access", "not a valid REQUEST_ACCESS");
+        // The decision is about the operation the worker asked for.
+        RemoteAccessRequest q = access_to(recA, envelope_epoch_boot(snap, bootArg));
+        q.source_registration = RegistrationId(regV); q.offset = off; q.length = len;
+        q.kind = static_cast<OperationKind>(kind); q.required_rights = access;
         q.expected_remote_key_generation = RemoteKeyGeneration(expKey);
-        q.authority = envelope_epoch_boot(snap, bootArg);
-        q.domain = dom; q.backend = syn->id(); q.node = NodeId(1); q.process = ProcessId(1);
-        AccessDecision d = rt.validate_remote_access(q);
-        send_frame(c, protocol::MessageKind::REQUEST_ACCESS_ACK, 4, wire::encode_access_ack((std::uint8_t)d.outcome, d.explanation));
-        PROOF(d.outcome == AccessOutcome::ALLOW, "worker B remote WRITE to worker A's buffer allowed under current authority");
+        const AccessDecision d = rt.validate_remote_access(q);
+        if (!send_frame(c.s, protocol::MessageKind::REQUEST_ACCESS_ACK, 4,
+                        wire::encode_access_ack(static_cast<std::uint8_t>(d.outcome), d.explanation))) return stop("B access", "send");
+        PROOF(d.outcome == AccessOutcome::ALLOW, "worker B remote " + std::string(operation_kind_name(q.kind)) +
+              " to worker A's buffer allowed under current authority");
+        if (o.scenario) PROOF(workerB.wait_exit() == 0, "worker B received the ALLOW in its own process");
         // Stale boot rejected.
         q.authority = envelope_epoch_boot(snap, 99);
-        AccessDecision d2 = rt.validate_remote_access(q);
-        PROOF(d2.outcome == AccessOutcome::REJECT_STALE_BOOT || d2.outcome != AccessOutcome::ALLOW,
+        const AccessDecision d2 = rt.validate_remote_access(q);
+        PROOF(d2.outcome == AccessOutcome::REJECT_STALE_BOOT,
               "stale-boot access rejected (" + std::string(access_outcome_name(d2.outcome)) + ")");
-        RDB_CLOSESOCK(c);
     }
 
-#ifdef _WIN32
-    if (workerA != INVALID_HANDLE_VALUE) {
-        TerminateProcess(workerA, 1); WaitForSingleObject(workerA, 2000); CloseHandle(workerA);
+    if (o.scenario) {
+        const bool alive = !workerA.exited();
+        const bool killed = workerA.kill(77);
+        const bool ended = workerA.wait_exit() == 77;
+        char byte = 0;
+        const bool silent = ::recv(connA.s, &byte, 1, 0) <= 0;
+        PROOF(alive && killed && ended && silent, "worker A killed as a real OS process");
     }
-    PROOF(true, "worker A killed as a real OS process");
-#else
-    PROOF(true, "worker A kill (non-Windows: process kill via OS not exercised)");
-#endif
+    connA.close();
+
     rt.note_participant_restart();
-    PROOF(true, "coordinator epoch advanced and participant restart noted after worker A loss");
+    PROOF(rt.current_epoch() == snap.coordinator_epoch.next() && rt.authority().worker_boot != snap.worker_boot &&
+          rt.accounting().participant_restarts.get() == 1,
+          "coordinator epoch advanced and participant restart noted after worker A loss");
 
     // Old registration authority is now stale.
     {
-        RemoteAccessRequest q; q.source_registration = regA; q.offset = 0; q.length = 4;
-        q.kind = OperationKind::WRITE; q.required_rights = access_mask(AccessRight::REMOTE_WRITE);
-        q.expected_buffer_generation = BufferGeneration(1); q.expected_registration_generation = RegistrationGeneration(1);
-        q.expected_remote_key_generation = keygenA; q.authority = envelope_epoch_boot(snap, bootA);
-        q.domain = dom; q.backend = syn->id(); q.node = NodeId(1); q.process = ProcessId(1);
-        AccessDecision d = rt.validate_remote_access(q);
-        PROOF(d.outcome != AccessOutcome::ALLOW, "old registration authority stale after restart (" + std::string(access_outcome_name(d.outcome)) + ")");
+        const AccessDecision d = rt.validate_remote_access(access_to(recA, envelope(snap)));
+        PROOF(d.outcome == AccessOutcome::REJECT_STALE_EPOCH, "old registration authority stale after restart (" + std::string(access_outcome_name(d.outcome)) + ")");
         // The registration itself is stale, not only the old envelope: the
         // current incarnation's own authority must not revive it either.
-        q.authority = envelope(rt.authority());
-        AccessDecision dc = rt.validate_remote_access(q);
-        PROOF(dc.outcome != AccessOutcome::ALLOW, "old registration rejected under the current incarnation's authority (" + std::string(access_outcome_name(dc.outcome)) + ")");
+        const AccessDecision dc = rt.validate_remote_access(access_to(recA, envelope(rt.authority())));
+        PROOF(dc.outcome == AccessOutcome::REJECT_STALE_EPOCH, "old registration rejected under the current incarnation's authority (" + std::string(access_outcome_name(dc.outcome)) + ")");
     }
 
     // Release worker A's stale registration so the buffer can be
     // re-registered under the fresh incarnation.
     {
-        std::string rex;
-        rt.revoke(regA, RevocationMode::HARD_REVOKE);
-        (void)rex;
-        PROOF(true, "worker A's stale registration revoked; buffer slot freed");
+        const RevokeResult rz = rt.revoke(recA.id, RevocationMode::HARD_REVOKE);
+        PROOF(rz.ok && rz.lifecycle == RegistrationLifecycle::REVOKED && rz.keys_invalidated,
+              "worker A's stale registration revoked; buffer slot freed");
     }
 
-    // Fresh worker A' restarts under a new WorkerBootId.
-    if (scenario) {
-        HANDLE ha2 = spawn_worker(worker_exe, host, portstr, "register-fresh", "");
-        (void)ha2;
-    }
+    // Fresh worker A' restarts under a new WorkerBootId. Its memory is a new
+    // allocation, so it registers buffer generation 2.
+    RegisterResult regNew;
+    RegistrationRecord recNew;
+    AuthoritySnapshot fresh;
     {
-        RDB_SOCKET c = ::accept(listener, nullptr, nullptr);
-        if (c == RDB_INVALID) { std::printf("coordinator: accept A' failed\n"); return 1; }
-        protocol::Frame f; std::string err;
-        if (!recv_frame(c, f, err)) { std::printf("coordinator: A' hello missing\n"); return 1; }
+        Worker workerNew;
+        Connection c;
+        if (o.scenario && !workerNew.spawn(o.worker_exe, host, portstr, "register-fresh", "")) return 1;
+        if (!accept_worker(listener, workerNew, c)) return stop("worker A' did not connect");
         const std::uint64_t bootNew = next_boot++;
-        AuthoritySnapshot fresh = snapshot(rt.current_epoch(), WorkerBootId(bootNew));
+        fresh = snapshot(rt.current_epoch(), WorkerBootId(bootNew));
+        fresh.owner_generation = snap.owner_generation.next(); // the owner restarted as well.
         rt.set_authority(fresh);
-        send_frame(c, protocol::MessageKind::HELLO_ACK, 5, wire::encode_hello_ack(bootNew, fresh.coordinator_epoch.value(), 1));
-        if (!recv_frame(c, f, err) || f.kind != protocol::MessageKind::REGISTER_BUFFER) { std::printf("coordinator: A' register missing\n"); return 1; }
-        BufferDescriptor d; std::uint64_t domid = 0, backendid = 0;
-        wire::decode_register(f.payload, d, domid, backendid);
-        rt.create_buffer(d);
-        RegisterResult rr = rt.register_buffer(d, syn->id(), dom, envelope(fresh));
-        send_frame(c, protocol::MessageKind::REGISTER_BUFFER_ACK, 6, wire::encode_register_ack(rr.ok, rr.registration.value(), 0, rr.explanation));
-        PROOF(rr.ok, "fresh worker A' re-registered buffer under new WorkerBootId=" + std::to_string(bootNew));
-        RDB_CLOSESOCK(c);
+        if (!greet(c, bootNew, fresh.coordinator_epoch.value(), 5, err)) return stop("A' hello", err);
+        if (!serve_register(c, rt, syn->id(), fresh, 6, regNew, recNew, err)) return stop("A' register", err);
+        PROOF(regNew.ok, "fresh worker A' re-registered buffer under new WorkerBootId=" + std::to_string(bootNew));
+        if (!regNew.ok) return stop("worker A' has no registration", regNew.explanation);
+        if (o.scenario) PROOF(workerNew.wait_exit() == 0, "worker A' received its registration in its own process");
     }
 
-    RDB_CLOSESOCK(listener);
+    // Replay every stale class against the fresh registration.
+    {
+        std::string ex;
+        const RemoteKeyGeneration old_key = recNew.remote_key.key_generation;
+        const bool rotated = rt.rotate_key(recNew.id, ex) && rt.get_registration(recNew.id, recNew);
+        const RemoteAccessRequest current = access_to(recNew, envelope(fresh));
+        PROOF(rotated && rt.validate_remote_access(current).outcome == AccessOutcome::ALLOW,
+              "current authority accepted before the replay");
+        const ProtectionDomainId gone = rt.create_protection_domain(NodeId(1), ProcessId(1));
+        rt.destroy_protection_domain(gone);
+
+        const auto replay = [&](const char* name, const RemoteAccessRequest& q, AccessOutcome expected) {
+            const AccessDecision d = rt.validate_remote_access(q);
+            PROOF(d.outcome == expected, std::string("stale ") + name + " rejected (" + std::string(access_outcome_name(d.outcome)) + ")");
+        };
+        RemoteAccessRequest q = current;
+        q.authority.coordinator_epoch = snap.coordinator_epoch;
+        replay("CoordinatorEpoch", q, AccessOutcome::REJECT_STALE_EPOCH);
+        q = current; q.authority.worker_boot = snap.worker_boot;
+        replay("WorkerBootId", q, AccessOutcome::REJECT_STALE_BOOT);
+        q = current; q.authority.owner_generation = snap.owner_generation;
+        replay("OwnerGeneration", q, AccessOutcome::REJECT_PERMISSION);
+        q = current; q.expected_buffer_generation = recA.buffer_generation;
+        replay("BufferGeneration", q, AccessOutcome::REJECT_STALE_BUFFER);
+        q = current; q.expected_registration_generation = recNew.registration_generation.next();
+        replay("RegistrationGeneration", q, AccessOutcome::REJECT_STALE_REGISTRATION);
+        q = current; q.expected_remote_key_generation = old_key;
+        replay("RemoteKeyGeneration", q, AccessOutcome::REJECT_STALE_KEY);
+        q = current; q.domain = gone;
+        replay("ProtectionDomainId", q, AccessOutcome::REJECT_DOMAIN);
+        q = access_to(recA, envelope(fresh));
+        replay("registration of the killed worker", q, AccessOutcome::REJECT_REVOKED);
+
+        RegistrationRecord after;
+        const AuthoritySnapshot now = rt.authority();
+        PROOF(rt.get_registration(recNew.id, after) && after.lifecycle == RegistrationLifecycle::ACTIVE &&
+              after.remote_key.key_generation == recNew.remote_key.key_generation &&
+              now.coordinator_epoch == fresh.coordinator_epoch && now.worker_boot == fresh.worker_boot &&
+              now.owner_generation == fresh.owner_generation &&
+              rt.validate_remote_access(current).outcome == AccessOutcome::ALLOW,
+              "the replays left the current authoritative state unchanged");
+
+        syn->advance_backend_generation();
+        replay("BackendGeneration", current, AccessOutcome::REJECT_BACKEND);
+    }
+    (void)dom;
+
     std::printf("SUMMARY success=%d failure=%d\n", g_success, g_failure);
-    if (g_proof) { std::fprintf(g_proof, "SUMMARY success=%d failure=%d\n", g_success, g_failure); std::fclose(g_proof); }
+    if (g_proof) std::fprintf(g_proof, "SUMMARY success=%d failure=%d\n", g_success, g_failure);
     std::fflush(stdout);
     return g_failure == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Options o;
+    if (!parse_options(argc, argv, o)) {
+        std::printf("rdma-buffer-coordinator [--port <0-65535>] [--worker <exe>] [--proof <file>] [--scenario]\n");
+        return 2;
+    }
+    if (!o.proof_path.empty()) {
+        g_proof = std::fopen(o.proof_path.c_str(), "w");
+        if (g_proof == nullptr) return stop("cannot write the proof file", o.proof_path);
+    }
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return stop("WSAStartup failed");
+#endif
+
+    Connection listener;
+    listener.s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listener.s == RDB_INVALID) return stop("socket failed");
+    int on = 1;
+#ifdef _WIN32
+    // On Windows SO_REUSEADDR would let a second coordinator take over the port.
+    const int option = SO_EXCLUSIVEADDRUSE;
+#else
+    const int option = SO_REUSEADDR;
+#endif
+    if (setsockopt(listener.s, SOL_SOCKET, option, reinterpret_cast<const char*>(&on), sizeof(on)) != 0) return stop("setsockopt failed");
+    sockaddr_in ba{};
+    ba.sin_family = AF_INET;
+    ba.sin_port = htons(static_cast<unsigned short>(o.port));
+    inet_pton(AF_INET, "127.0.0.1", &ba.sin_addr);
+    if (::bind(listener.s, reinterpret_cast<sockaddr*>(&ba), sizeof(ba)) != 0 || ::listen(listener.s, 8) != 0) {
+        return stop("bind/listen failed");
+    }
+    socklen_t length = sizeof(ba);
+    if (::getsockname(listener.s, reinterpret_cast<sockaddr*>(&ba), &length) != 0) return stop("getsockname failed");
+
+    const int rc = run(o, listener.s, ntohs(ba.sin_port));
+    if (g_proof) std::fclose(g_proof);
+    return rc;
 }

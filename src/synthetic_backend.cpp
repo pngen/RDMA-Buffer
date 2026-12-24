@@ -95,7 +95,7 @@ std::string SyntheticBackend::can_register(const BufferDescriptor& buffer) const
     const auto vr = validate_range(buffer);
     if (!vr.ok) return vr.code;
     if (required_alignment_ != 0 && buffer.alignment != 0 &&
-        (buffer.alignment % required_alignment_ != 0 || required_alignment_ % buffer.alignment != 0)) {
+        buffer.alignment % required_alignment_ != 0) {
         return "ALIGNMENT_INCOMPATIBLE";
     }
     // Remote capability gating: requested remote rights must be supported.
@@ -147,7 +147,7 @@ RegisterOutcome SyntheticBackend::register_buffer(const BufferDescriptor& buffer
     r.keys.provenance = Provenance::SYNTHETIC;
     r.transport = TransportId(0x53594E54ull);
     r.nic = nic_;
-    r.device = ctx.worker.is_valid() ? DeviceId(ctx.worker.value() + 1) : DeviceId{};
+    r.device = buffer.device;
     r.provenance = Provenance::SYNTHETIC;
     r.freshness = Freshness::VALID;
 
@@ -197,6 +197,10 @@ AccessOutcome SyntheticBackend::query_remote_access(const RegisterHandle& handle
     if (e.revoked) {
         explanation = "Synthetic registration has been revoked.";
         return AccessOutcome::REJECT_REVOKED;
+    }
+    if (key.remote_key_id != e.reg.keys.remote_key_id) {
+        explanation = "The remote key does not belong to this synthetic registration.";
+        return AccessOutcome::REJECT_STALE_KEY;
     }
     if (key.remote_key_generation != e.key_generation) {
         explanation = "Synthetic remote key generation " + std::to_string(key.remote_key_generation.value()) +
@@ -271,10 +275,22 @@ bool SyntheticBackend::rotate_key(const RegisterHandle& handle, RemoteKeyGenerat
         explanation = "rotate_key: synthetic registration not found.";
         return false;
     }
+    if (it->second.revoked) {
+        explanation = "rotate_key: synthetic registration has been revoked.";
+        return false;
+    }
     it->second.key_generation = new_gen;
     it->second.reg.keys.remote_key_generation = new_gen;
     it->second.revalidate_required = false;
     explanation = "synthetic key rotated to generation " + std::to_string(new_gen.value());
+    return true;
+}
+
+bool SyntheticBackend::revoke_registration(const RegisterHandle& handle, RemoteKeyGeneration new_gen,
+                                           std::string& explanation) {
+    if (!rotate_key(handle, new_gen, explanation)) return false;
+    entries_.at(handle.handle).revoked = true;
+    explanation = "synthetic registration revoked";
     return true;
 }
 
@@ -291,6 +307,7 @@ void SyntheticBackend::rollover_transport_generation() noexcept {
         (void)k;
         e.revalidate_required = true;
         e.key_generation = e.key_generation.next();
+        e.reg.keys.remote_key_generation = e.key_generation;
     }
 }
 
@@ -302,6 +319,7 @@ void SyntheticBackend::rollover_nic_generation() noexcept {
         (void)k;
         e.revalidate_required = true;
         e.key_generation = e.key_generation.next();
+        e.reg.keys.remote_key_generation = e.key_generation;
     }
 }
 
@@ -342,7 +360,7 @@ AccessOutcome SyntheticBackend::simulate_remote(OperationKind kind,
         AccessOutcome o = query_remote_access(h, e.reg.keys, kind, offset, length, explanation);
         if (o == AccessOutcome::ALLOW) {
             std::uint64_t state = seed_ ^ e.reg.memory_region_id.value() ^ (offset << 3);
-            result_delta = xorshift64(state) % length;
+            if (length != 0) result_delta = xorshift64(state) % length;
             explanation = "Synthetic remote " + std::string(access_outcome_name(AccessOutcome::ALLOW)) +
                           " simulated (provenance=SYNTHETIC).";
         }

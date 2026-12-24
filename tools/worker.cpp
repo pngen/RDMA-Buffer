@@ -8,11 +8,10 @@
 #include "rdmabuffer/codec.hpp"
 #include "rdmabuffer/protocol.hpp"
 
-#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -24,6 +23,10 @@
 #define RDB_CLOSESOCK closesocket
 #else
 // Portable fallback is intentionally limited; the proof runs on Windows.
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #define RDB_SOCKET int
 #define RDB_INVALID (-1)
 #define RDB_CLOSESOCK(c) ::close(c)
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
     if (s == RDB_INVALID) { std::printf("worker: socket failed\n"); return 1; }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<u_short>(port));
+    addr.sin_port = htons(static_cast<unsigned short>(port));
     inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         std::printf("worker: connect failed\n");
@@ -127,7 +130,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     std::uint64_t boot = 0, epoch = 0, node = 0;
-    wire::decode_hello_ack(payload, boot, epoch, node);
+    if (!wire::decode_hello_ack(payload, boot, epoch, node)) { std::printf("worker: malformed hello ack\n"); return 3; }
     std::printf("WORKER %s BOOT %llu EPOCH %llu NODE %llu\n", role.c_str(),
                 static_cast<unsigned long long>(boot), static_cast<unsigned long long>(epoch),
                 static_cast<unsigned long long>(node));
@@ -135,7 +138,8 @@ int main(int argc, char** argv) {
     if (role == "register" || role == "register-hold" || role == "register-fresh") {
         BufferDescriptor d;
         d.id = BufferId(1);
-        d.generation = BufferGeneration(1);
+        // A restarted worker has allocated its memory anew.
+        d.generation = BufferGeneration(role == "register-fresh" ? 2 : 1);
         d.domain = MemoryDomain::SYNTHETIC_REMOTE_CAPABLE;
         d.base.address = 0x1000;
         d.base.kind = PointerKind::SYNTHETIC;
@@ -162,13 +166,14 @@ int main(int argc, char** argv) {
             std::printf("worker: register ack failed (%s)\n", err.c_str()); return 4;
         }
         bool ok = false; std::uint64_t reg = 0, keygen = 0; std::string msg;
-        wire::decode_register_ack(ackp, ok, reg, keygen, msg);
+        if (!wire::decode_register_ack(ackp, ok, reg, keygen, msg)) { std::printf("worker: malformed register ack\n"); return 4; }
         std::printf("WORKER %s REGISTERED reg=%llu keygen=%llu ok=%d msg=%s\n", role.c_str(),
                     static_cast<unsigned long long>(reg), static_cast<unsigned long long>(keygen), ok ? 1 : 0, msg.c_str());
         // For register-hold: stay alive (silently) until the coordinator kills
-        // this OS process.
+        // this OS process. If the coordinator is gone, nobody will.
         if (role == "register-hold") {
-            for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); }
+            char byte = 0;
+            while (::recv(s, &byte, 1, 0) > 0) {}
         }
         return ok ? 0 : 5;
     }
@@ -187,11 +192,12 @@ int main(int argc, char** argv) {
             std::printf("worker: access ack failed (%s)\n", err.c_str()); return 6;
         }
         std::uint8_t outcome = 0; std::string msg;
-        wire::decode_access_ack(ap, outcome, msg);
+        if (!wire::decode_access_ack(ap, outcome, msg)) { std::printf("worker: malformed access ack\n"); return 6; }
         std::printf("WORKER %s ACCESS outcome=%u msg=%s\n", role.c_str(), static_cast<unsigned>(outcome), msg.c_str());
-        return 0;
+        return outcome == static_cast<std::uint8_t>(AccessOutcome::ALLOW) ? 0 : 7;
     }
 
+    std::printf("worker: unknown role %s\n", role.c_str());
     RDB_CLOSESOCK(s);
-    return 0;
+    return 2;
 }

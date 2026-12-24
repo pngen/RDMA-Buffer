@@ -8,12 +8,26 @@
 #pragma comment(lib, "kernel32.lib")
 #endif
 
+#ifndef _WIN32
+#include <cstdio>
+#include <unistd.h>
+#endif
+
+#include <atomic>
 #include <cstring>
 #include <new>
 #include <string>
 
 namespace rdmabuffer {
 namespace windows_os {
+
+namespace {
+// A name no other save uses, in this process or in another one.
+std::string temporary_name(const std::string& path, std::uint64_t process) {
+    static std::atomic<std::uint64_t> counter{0};
+    return path + "." + std::to_string(process) + "-" + std::to_string(++counter) + ".tmp";
+}
+} // namespace
 
 #ifdef _WIN32
 
@@ -83,7 +97,50 @@ std::uint64_t touch_range(volatile unsigned char* p, std::uint64_t length) {
     return touched;
 }
 
+bool replace_file(const std::string& path, const std::uint8_t* data, std::size_t size, std::string& err) {
+    const std::string tmp = temporary_name(path, GetCurrentProcessId());
+    HANDLE h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = "IO_ERROR_OPEN"; return false; }
+    bool ok = true;
+    for (std::size_t done = 0; ok && done < size;) {
+        const std::size_t left = size - done;
+        const DWORD chunk = left > (1u << 30) ? (1u << 30) : static_cast<DWORD>(left);
+        DWORD written = 0;
+        ok = WriteFile(h, data + done, chunk, &written, nullptr) != 0 && written == chunk;
+        done += written;
+    }
+    ok = ok && FlushFileBuffers(h) != 0;
+    ok = CloseHandle(h) != 0 && ok;
+    for (int attempt = 0; ok; ++attempt) {
+        if (MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            err.clear();
+            return true;
+        }
+        // Another process that has the file open delays the replacement.
+        const DWORD code = GetLastError();
+        ok = attempt < 200 && (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED);
+        if (ok) Sleep(10);
+    }
+    DeleteFileA(tmp.c_str());
+    err = "IO_ERROR_WRITE";
+    return false;
+}
+
 #else // !_WIN32
+
+bool replace_file(const std::string& path, const std::uint8_t* data, std::size_t size, std::string& err) {
+    const std::string tmp = temporary_name(path, static_cast<std::uint64_t>(::getpid()));
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) { err = "IO_ERROR_OPEN"; return false; }
+    bool ok = std::fwrite(data, 1, size, f) == size;
+    ok = std::fflush(f) == 0 && ok;
+    ok = ::fsync(::fileno(f)) == 0 && ok;
+    ok = std::fclose(f) == 0 && ok;
+    if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) { err.clear(); return true; }
+    std::remove(tmp.c_str());
+    err = "IO_ERROR_WRITE";
+    return false;
+}
 
 std::uint64_t page_size() noexcept { return 4096; }
 

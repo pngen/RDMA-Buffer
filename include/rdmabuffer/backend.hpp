@@ -123,6 +123,15 @@ public:
                             RemoteKeyGeneration new_gen,
                             std::string& explanation) = 0;
 
+    // Ends the remote authority of a registration at the backend; `new_gen` is
+    // the generation the runtime moved its key to. A backend without a revoked
+    // state only moves the key on.
+    virtual bool revoke_registration(const RegisterHandle& handle,
+                                     RemoteKeyGeneration new_gen,
+                                     std::string& explanation) {
+        return rotate_key(handle, new_gen, explanation);
+    }
+
     // Backend-scoped generation rollover (used by synthetic/NIC topologies).
     virtual void advance_backend_generation() noexcept = 0;
 };

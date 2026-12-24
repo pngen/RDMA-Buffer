@@ -148,7 +148,7 @@ int main() {
     // HOST_PINNED descriptor (real buffer pointer value embedded as numeric).
     BufferDescriptor hp;
     hp.id = BufferId(1); hp.generation = BufferGeneration(1);
-    hp.domain = MemoryDomain::SYNTHETIC_REMOTE_CAPABLE;
+    hp.domain = MemoryDomain::HOST_PINNED;
     hp.base.address = reinterpret_cast<std::uintptr_t>(pinned);
     hp.base.kind = PointerKind::VIRTUAL;
     hp.byte_length = bytes; hp.alignment = 4096; hp.page_size = 4096;
@@ -161,13 +161,37 @@ int main() {
     rt.create_buffer(hp);
     RegisterResult hr = rt.register_buffer(hp, syn->id(), dom, e);
     report("HOST_PINNED descriptor registered (synthetic backend)", hr.ok);
-    // Stale buffer generation proof: generation 2 replaces generation 1.
+    report("HOST_PINNED bytes accounted while registered", rt.accounting().pinned_bytes.get() == bytes);
+
+    // Stale buffer generation proof: the memory of generation 1 is freed and
+    // allocated again as generation 2.
+    const auto access = [&](const RegistrationRecord& r) {
+        RemoteAccessRequest q;
+        q.source_registration = r.id; q.offset = 0; q.length = 4096;
+        q.kind = OperationKind::WRITE; q.required_rights = access_mask(AccessRight::REMOTE_WRITE);
+        q.expected_buffer_generation = r.buffer_generation;
+        q.expected_registration_generation = r.registration_generation;
+        q.expected_remote_key_generation = r.remote_key.key_generation;
+        q.authority = e; q.domain = dom; q.backend = syn->id();
+        return rt.validate_remote_access(q).outcome;
+    };
+    RegistrationRecord gen1;
+    report("generation 1 accepted while it is current",
+           rt.get_registration(hr.registration, gen1) && access(gen1) == AccessOutcome::ALLOW);
+    CK(cudaFreeHost(pinned));
+    pinned = nullptr;
+    CK(cudaMallocHost(&pinned, bytes));
     BufferDescriptor hp2 = hp; hp2.generation = BufferGeneration(2);
+    hp2.base.address = reinterpret_cast<std::uintptr_t>(pinned);
     rt.create_buffer(hp2);
     RegistrationRecord rec;
-    rt.get_registration(hr.registration, rec);
     report("old generation 1 registration invalidated (STALE) after reallocation",
-           rec.lifecycle == RegistrationLifecycle::STALE);
+           rt.get_registration(hr.registration, rec) && rec.lifecycle == RegistrationLifecycle::STALE);
+    report("replay of generation 1 rejected", access(gen1) != AccessOutcome::ALLOW);
+    RegisterResult hr2 = rt.register_buffer(hp2, syn->id(), dom, e);
+    RegistrationRecord gen2;
+    report("generation 2 registered and accepted",
+           hr2.ok && rt.get_registration(hr2.registration, gen2) && access(gen2) == AccessOutcome::ALLOW);
 
     // CUDA_DEVICE descriptor: capability is NOT_SUPPORTED for remote registration.
     BufferDescriptor cd;
@@ -185,9 +209,13 @@ int main() {
     std::string can = syn->can_register(cd);
     std::printf("CUDA_DEVICE registration_capability=%s (synthetic backend does not register CUDA device memory)\n",
                 can.empty() ? "UNKNOWN" : can.c_str());
-    report("CUDA device memory registration_capability correctly UNSUPPORTED/UNKNOWN by synthetic backend",
-           !can.empty() || cprobe.device_remote_register != CapabilityState::SUPPORTED);
-    (void)can;
+    report("CUDA device memory refused by the synthetic backend", can == "DOMAIN_UNSUPPORTED");
+    report("CUDA device memory not registered by the runtime",
+           rt.create_buffer(cd).is_valid() && !rt.register_buffer(cd, syn->id(), dom, e).ok);
+    std::string ex;
+    report("registrations released before the memory is freed",
+           rt.deregister(hr.registration, ex) && rt.deregister(hr2.registration, ex) &&
+           rt.accounting_clean() && syn->live_registrations() == 0);
 
     // Cleanup.
     CK(cudaFree(devRes));

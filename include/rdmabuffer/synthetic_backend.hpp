@@ -15,6 +15,8 @@
 
 #pragma once
 
+#ifndef RDMABUFFER_NO_SYNTHETIC_RDMA // the library was built without it.
+
 #include "backend.hpp"
 #include "enums.hpp"
 #include "generation.hpp"
@@ -64,6 +66,9 @@ public:
                     RemoteKeyGeneration new_gen,
                     std::string& explanation) override;
 
+    bool revoke_registration(const RegisterHandle& handle,
+                             RemoteKeyGeneration new_gen,
+                             std::string& explanation) override;
     void advance_backend_generation() noexcept override;
 
     // -- Configuration (SYNTHETIC capability profile) ----------------------
@@ -133,3 +138,5 @@ private:
 };
 
 } // namespace rdmabuffer
+
+#endif // RDMABUFFER_NO_SYNTHETIC_RDMA

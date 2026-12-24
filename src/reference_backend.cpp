@@ -51,6 +51,7 @@ std::string ReferenceBackend::can_register(const BufferDescriptor& buffer) const
     if (buffer.byte_length == 0) return "ZERO_LENGTH";
     const auto vr = validate_range(buffer);
     if (!vr.ok) return vr.code;
+    if (buffer.alignment % caps.required_alignment != 0) return "ALIGNMENT_INCOMPATIBLE";
     if (access_has(buffer.requested_access, AccessRight::REMOTE_ATOMIC)) {
         return "REMOTE_ATOMIC_UNSUPPORTED";
     }
@@ -128,6 +129,10 @@ AccessOutcome ReferenceBackend::query_remote_access(const RegisterHandle& handle
         explanation = "Reference registration has been revoked.";
         return AccessOutcome::REJECT_REVOKED;
     }
+    if (key.remote_key_id != e.reg.keys.remote_key_id) {
+        explanation = "The remote key does not belong to this reference registration.";
+        return AccessOutcome::REJECT_STALE_KEY;
+    }
     if (key.remote_key_generation != e.reg.keys.remote_key_generation) {
         explanation = "Reference remote key generation is stale.";
         return AccessOutcome::REJECT_STALE_KEY;
@@ -179,8 +184,20 @@ bool ReferenceBackend::rotate_key(const RegisterHandle& handle, RemoteKeyGenerat
         explanation = "rotate_key: reference registration not found.";
         return false;
     }
+    if (it->second.revoked) {
+        explanation = "rotate_key: reference registration has been revoked.";
+        return false;
+    }
     it->second.reg.keys.remote_key_generation = new_gen;
     explanation = "reference key rotated to generation " + std::to_string(new_gen.value());
+    return true;
+}
+
+bool ReferenceBackend::revoke_registration(const RegisterHandle& handle, RemoteKeyGeneration new_gen,
+                                           std::string& explanation) {
+    if (!rotate_key(handle, new_gen, explanation)) return false;
+    entries_.at(handle.handle).revoked = true;
+    explanation = "reference registration revoked";
     return true;
 }
 

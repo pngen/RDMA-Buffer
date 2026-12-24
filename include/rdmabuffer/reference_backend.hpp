@@ -68,6 +68,9 @@ public:
                     RemoteKeyGeneration new_gen,
                     std::string& explanation) override;
 
+    bool revoke_registration(const RegisterHandle& handle,
+                             RemoteKeyGeneration new_gen,
+                             std::string& explanation) override;
     void advance_backend_generation() noexcept override;
 
     // Real host-memory preparation probe (Windows: VirtualAlloc + VirtualLock).

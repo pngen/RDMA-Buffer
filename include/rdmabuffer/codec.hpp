@@ -65,6 +65,10 @@ inline bool read_descriptor(bytes::Reader& r, BufferDescriptor& d) {
     if (lt > static_cast<std::uint8_t>(LifetimePolicy::EPHEMERAL)) return false;
     if (pv > static_cast<std::uint8_t>(Provenance::UNKNOWN)) return false;
     if (fr > static_cast<std::uint8_t>(Freshness::UNKNOWN)) return false;
+    if (am > 0x1Fu) return false;                                  // undefined right.
+    std::uint64_t end = 0;
+    if (!d.generation.is_valid()) return false;                    // impossible generation.
+    if (!checked_add(d.base.address, d.byte_length, end)) return false; // malformed range.
     d.direction = static_cast<TransferDirection>(dr);
     d.requested_access = am;
     d.registration_mode = static_cast<RegistrationMode>(rm);
@@ -81,7 +85,7 @@ inline std::vector<std::uint8_t> encode_hello(const std::string& role) {
     bytes::Writer w; w.str(role); return w.take();
 }
 inline bool decode_hello(std::span<const std::uint8_t> p, std::string& role) {
-    bytes::Reader r(p); return r.str(role, 64);
+    bytes::Reader r(p); return r.str(role, 64) && r.remaining() == 0;
 }
 
 // HELLO_ACK payload: boot u64, epoch u64, node u64.
@@ -89,7 +93,7 @@ inline std::vector<std::uint8_t> encode_hello_ack(std::uint64_t boot, std::uint6
     bytes::Writer w; w.u64(boot); w.u64(epoch); w.u64(node); return w.take();
 }
 inline bool decode_hello_ack(std::span<const std::uint8_t> p, std::uint64_t& boot, std::uint64_t& epoch, std::uint64_t& node) {
-    bytes::Reader r(p); return r.u64(boot) && r.u64(epoch) && r.u64(node);
+    bytes::Reader r(p); return r.u64(boot) && r.u64(epoch) && r.u64(node) && r.remaining() == 0;
 }
 
 // REGISTER payload: descriptor + domain u64.
@@ -99,7 +103,7 @@ inline std::vector<std::uint8_t> encode_register(const BufferDescriptor& d, std:
 inline bool decode_register(std::span<const std::uint8_t> p, BufferDescriptor& d, std::uint64_t& domain, std::uint64_t& backend) {
     bytes::Reader r(p);
     if (!r.u64(domain) || !r.u64(backend)) return false;
-    return read_descriptor(r, d);
+    return read_descriptor(r, d) && r.remaining() == 0;
 }
 
 // REGISTER_ACK payload: ok u8, reg_id u64, key_gen u64, msg string.
@@ -108,7 +112,7 @@ inline std::vector<std::uint8_t> encode_register_ack(bool ok, std::uint64_t reg,
 }
 inline bool decode_register_ack(std::span<const std::uint8_t> p, bool& ok, std::uint64_t& reg, std::uint64_t& keygen, std::string& msg) {
     bytes::Reader r(p); std::uint8_t o = 0;
-    if (!r.u8(o) || !r.u64(reg) || !r.u64(keygen) || !r.str(msg, 4096)) return false;
+    if (!r.u8(o) || !r.u64(reg) || !r.u64(keygen) || !r.str(msg, 4096) || o > 1 || r.remaining() != 0) return false;
     ok = o != 0;
     return true;
 }
@@ -121,7 +125,9 @@ inline std::vector<std::uint8_t> encode_access(std::uint64_t reg, std::uint64_t 
 inline bool decode_access(std::span<const std::uint8_t> p, std::uint64_t& reg, std::uint64_t& off, std::uint64_t& len,
                           std::uint64_t& kind, std::uint8_t& access, std::uint64_t& boot, std::uint64_t& expkeygen) {
     bytes::Reader r(p); return r.u64(reg) && r.u64(off) && r.u64(len) && r.u64(kind) &&
-        r.u8(access) && r.u64(boot) && r.u64(expkeygen);
+        r.u8(access) && r.u64(boot) && r.u64(expkeygen) &&
+        kind <= static_cast<std::uint64_t>(OperationKind::ATOMIC_COMPARE_SWAP) && access <= 0x1Fu &&
+        r.remaining() == 0;
 }
 
 // ACCESS_ACK payload: outcome u8, msg string.
@@ -129,7 +135,8 @@ inline std::vector<std::uint8_t> encode_access_ack(std::uint8_t outcome, const s
     bytes::Writer w; w.u8(outcome); w.str(msg); return w.take();
 }
 inline bool decode_access_ack(std::span<const std::uint8_t> p, std::uint8_t& outcome, std::string& msg) {
-    bytes::Reader r(p); return r.u8(outcome) && r.str(msg, 4096);
+    bytes::Reader r(p); return r.u8(outcome) && r.str(msg, 4096) &&
+        outcome <= static_cast<std::uint8_t>(AccessOutcome::REJECT_LEASE) && r.remaining() == 0;
 }
 
 // RAW_RESULT payload: ok u8, msg string (used for revoke/deregister/persist).
@@ -138,7 +145,7 @@ inline std::vector<std::uint8_t> encode_result(bool ok, const std::string& msg) 
 }
 inline bool decode_result(std::span<const std::uint8_t> p, bool& ok, std::string& msg) {
     bytes::Reader r(p); std::uint8_t o = 0;
-    if (!r.u8(o) || !r.str(msg, 4096)) return false;
+    if (!r.u8(o) || !r.str(msg, 4096) || o > 1 || r.remaining() != 0) return false;
     ok = o != 0; return true;
 }
 

@@ -15,6 +15,7 @@ set(RDMABUFFER_TEST_BINARIES
   test_concurrency
   test_adversarial
   test_multiprocess
+  test_contract
 )
 
 foreach(test_bin ${RDMABUFFER_TEST_BINARIES})
@@ -29,6 +30,8 @@ if(RDMABUFFER_ENABLE_CUDA)
   target_link_libraries(test_cuda PRIVATE rdmabuffer rdmabuffer_cuda)
   add_test(NAME test_cuda COMMAND test_cuda)
   set_tests_properties(test_cuda PROPERTIES LABELS "cuda")
+  add_test(NAME cuda_proof COMMAND rdma-buffer-cuda-proof)
+  set_tests_properties(cuda_proof PROPERTIES LABELS "cuda")
 endif()
 
 # The multiprocess proof coordinates the coordinator and worker executables.

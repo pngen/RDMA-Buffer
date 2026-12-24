@@ -107,19 +107,21 @@ inline AccessDecision validate_authority(const AuthoritySnapshot& snap, const Au
         return make_decision(AccessOutcome::REJECT_PERMISSION,
             "Owner is not current for this authority snapshot.");
     }
-    if (env.owner_generation.is_valid() && snap.owner_generation.is_valid() &&
-        env.owner_generation != snap.owner_generation) {
+    if (env.owner_generation != snap.owner_generation) {
         return make_decision(AccessOutcome::REJECT_PERMISSION,
             "OwnerGeneration mismatch; owner authority has been reissued.");
     }
-    if (env.worker_generation.is_valid() && snap.worker_generation.is_valid() &&
-        env.worker_generation != snap.worker_generation) {
+    if (env.worker_generation != snap.worker_generation) {
         return make_decision(AccessOutcome::REJECT_PERMISSION,
             "WorkerGeneration mismatch; worker incarnation has been reissued.");
     }
     if (!env.node.is_valid() || !snap.node.is_valid() || env.node != snap.node) {
         return make_decision(AccessOutcome::REJECT_PERMISSION,
             "Node identity mismatch.");
+    }
+    if (env.process != snap.process) {
+        return make_decision(AccessOutcome::REJECT_PERMISSION,
+            "Process identity mismatch.");
     }
     return make_decision(AccessOutcome::ALLOW, "Authority is current.");
 }

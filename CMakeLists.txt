@@ -31,12 +31,12 @@ endif()
 # ---------------------------------------------------------------------------
 function(rdmabuffer_set_warnings target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /WX)
+    target_compile_options(${target} PRIVATE /W4 $<$<BOOL:${RDMABUFFER_WARNINGS_AS_ERRORS}>:/WX>)
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
       target_compile_options(${target} PRIVATE /Zi)
     endif()
   else()
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${RDMABUFFER_WARNINGS_AS_ERRORS}>:-Werror>)
   endif()
 endfunction()
 
@@ -45,7 +45,6 @@ endfunction()
 # ---------------------------------------------------------------------------
 set(RDMABUFFER_CORE_SOURCES
   src/registry.cpp
-  src/synthetic_backend.cpp
   src/reference_backend.cpp
   src/persistence.cpp
   src/protocol.cpp
@@ -53,6 +52,22 @@ set(RDMABUFFER_CORE_SOURCES
   src/explain.cpp
   src/windows_os.cpp
 )
+
+if(RDMABUFFER_ENABLE_SYNTHETIC_RDMA)
+  list(APPEND RDMABUFFER_CORE_SOURCES src/synthetic_backend.cpp)
+else()
+  # The tests, examples, benchmarks and tools all run on the synthetic backend.
+  message(STATUS "RDMABuffer: synthetic backend disabled; building the library only")
+  set(RDMABUFFER_BUILD_TESTS OFF)
+  set(RDMABUFFER_BUILD_EXAMPLES OFF)
+  set(RDMABUFFER_BUILD_BENCHMARKS OFF)
+  set(RDMABUFFER_BUILD_CLI OFF)
+endif()
+foreach(physical RDMABUFFER_ENABLE_WINDOWS_RDMA RDMABUFFER_ENABLE_VERBS)
+  if(${physical})
+    message(WARNING "${physical}: this version has no physical RDMA backend; none is built.")
+  endif()
+endforeach()
 
 add_library(rdmabuffer ${RDMABUFFER_CORE_SOURCES})
 add_library(RDMABuffer::rdmabuffer ALIAS rdmabuffer)
@@ -63,6 +78,7 @@ target_include_directories(rdmabuffer
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_compile_features(rdmabuffer PUBLIC cxx_std_20)
 target_compile_definitions(rdmabuffer PRIVATE RDMABUFFER_BUILDING_LIBRARY)
 target_compile_definitions(rdmabuffer PUBLIC RDMABUFFER_VERSION_MAJOR=1 RDMABUFFER_VERSION_MINOR=0 RDMABUFFER_VERSION_PATCH=0)
 
@@ -112,9 +128,11 @@ if(RDMABUFFER_ENABLE_CUDA)
   # CUDA compilation is handled by nvcc; the strict MSVC /W4 /WX sweep is applied
   # to the portable core, not to external CUDA runtime headers.
 
-  add_executable(rdma-buffer-cuda-proof src/cuda_proof.cu)
-  target_link_libraries(rdma-buffer-cuda-proof PRIVATE rdmabuffer rdmabuffer_cuda)
-  target_compile_definitions(rdma-buffer-cuda-proof PRIVATE RDMABUFFER_HAS_CUDA)
+  if(RDMABUFFER_ENABLE_SYNTHETIC_RDMA)
+    add_executable(rdma-buffer-cuda-proof src/cuda_proof.cu)
+    target_link_libraries(rdma-buffer-cuda-proof PRIVATE rdmabuffer rdmabuffer_cuda)
+    target_compile_definitions(rdma-buffer-cuda-proof PRIVATE RDMABUFFER_HAS_CUDA)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

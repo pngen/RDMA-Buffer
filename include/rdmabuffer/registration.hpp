@@ -95,6 +95,7 @@ inline bool can_transition(RegistrationLifecycle from, RegistrationLifecycle to)
             return false; // terminal unless STALE/REVALIDATION_REQUIRED via force.
         case RegistrationLifecycle::FAILED:
             return to == RegistrationLifecycle::UNREGISTERED ||
+                   to == RegistrationLifecycle::DEREGISTERING ||
                    to == RegistrationLifecycle::DEREGISTERED;
         case RegistrationLifecycle::STALE:
             return to == RegistrationLifecycle::REVALIDATION_REQUIRED ||
@@ -102,6 +103,7 @@ inline bool can_transition(RegistrationLifecycle from, RegistrationLifecycle to)
                    to == RegistrationLifecycle::DEREGISTERED;
         case RegistrationLifecycle::REVALIDATION_REQUIRED:
             return to == RegistrationLifecycle::REGISTERING ||
+                   to == RegistrationLifecycle::DEREGISTERING ||
                    to == RegistrationLifecycle::DEREGISTERED;
     }
     return false;

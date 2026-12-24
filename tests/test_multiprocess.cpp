@@ -31,10 +31,10 @@ static bool run_coordinator_scenario(const std::string& coordExe, const std::str
     // pipe would block on a held child; the file avoids that entirely.
     char tmp[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp);
-    std::string proof = std::string(tmp) + "rdma_buffer_mp_proof.txt";
+    std::string proof = std::string(tmp) + "rdma_buffer_mp_proof_" + std::to_string(GetCurrentProcessId()) + ".txt";
     std::remove(proof.c_str());
 
-    const std::string cmd = "\"" + normalize_slash(coordExe) + "\" --port 39123 --scenario --worker \"" + normalize_slash(workerExe) + "\" --proof \"" + normalize_slash(proof) + "\"";
+    const std::string cmd = "\"" + normalize_slash(coordExe) + "\" --port 0 --scenario --worker \"" + normalize_slash(workerExe) + "\" --proof \"" + normalize_slash(proof) + "\"";
     STARTUPINFOA si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::vector<char> cl(cmd.begin(), cmd.end()); cl.push_back('\0');
@@ -42,7 +42,7 @@ static bool run_coordinator_scenario(const std::string& coordExe, const std::str
         std::printf("multiprocess: CreateProcess failed (%lu)\n", (unsigned long)GetLastError());
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 15000);
+    WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD rc = 0;
     GetExitCodeProcess(pi.hProcess, &rc);
     CloseHandle(pi.hProcess);
@@ -56,6 +56,7 @@ static bool run_coordinator_scenario(const std::string& coordExe, const std::str
         while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
         std::fclose(f);
     }
+    std::remove(proof.c_str());
     std::printf("%s", out.c_str());
     std::printf("multiprocess coordinator exit=%lu\n", (unsigned long)rc);
     if (rc != 0) return false;
